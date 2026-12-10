@@ -585,7 +585,121 @@ function resize(){const ratio=Math.min(devicePixelRatio||1,1.75),w=Math.max(1,Ma
 new ResizeObserver(resize).observe(arena);resize();
 function frame(t){const elapsed=Math.max(0,(t-last)/1000||0),dt=Math.min(.035,elapsed);last=t;if(mode!=="pause")time+=dt;update(dt,elapsed);updateAim(dt);arena.toggleAttribute("data-live",mode==="live");gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);g.clearRect(0,0,v.width,v.height);render();
  const o=p[0];$("score").textContent="라운드 "+scores[0]+" : "+scores[1]+"　·　"+Math.ceil(remaining)+"초"+"　◆ "+collection.gems;$("stats").textContent="체력 "+o.hp+"　·　"+skinName(o.w,collection.loadouts[o.w].equip)+"　"+(o.reload?"재장전 중":o.w===3?"근접":o.ammo+"/"+guns[o.w].mag);requestAnimationFrame(frame)}
-buildMap(0);gl.bindBuffer(gl.ARRAY_BUFFER,terrain);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(scene),gl.STATIC_DRAW);mapIndex=-1;cards();spawn();requestAnimationFrame(frame);
+// SUN ARENA: online room prototype (paste before the final })();)
+{
+  let peer=null, conn=null, role='', generation=0, sent=0, lastInput=0;
+  let remote={}, pending=[], guestAim=null, guestRound=-1;
+  const original={update,think,look,jump,slide,reload,pause,modal,action:$('action').onclick};
+  const ui=document.createElement('div');
+  ui.style.cssText='margin-top:12px;padding:12px;border:1px solid #85b9c7;border-radius:12px;display:grid;gap:8px';
+  ui.innerHTML='<b>온라인 1대1 (테스트)</b><button id="netHost">방 만들기</button><input id="netCode" placeholder="친구의 방 코드" maxlength="12" autocomplete="off" style="padding:10px;border-radius:8px;width:100%"><button id="netJoin">방 참가</button><button id="netStop" hidden>연결 취소</button><small id="netStatus" role="status">아는 친구와만 방 코드를 공유하세요.</small>';
+  $('start').after(ui);
+  const status=s=>{$('netStatus').textContent=s};
+  const send=m=>{try{if(conn?.open)conn.send(m)}catch{}};
+  const finite=(x,d=0)=>typeof x==='number'&&Number.isFinite(x)?x:d;
+  function resetControls(){remote={};pending=[];guestAim=null;guestRound=-1;lastInput=0;sent=0;}
+  function stop(message){
+    ++generation;const oldConn=conn,oldPeer=peer;conn=peer=null;role='';resetControls();
+    try{oldConn?.close();oldPeer?.destroy()}catch{}
+    $('start').disabled=false;$('netHost').disabled=$('netJoin').disabled=false;
+    $('netStop').hidden=true;$('pause').textContent='일시정지';
+    if(mode!=='select'){mode='end';original.action();}
+    status(message||'연결을 종료했습니다.');
+  }
+  function loading(r){role=r;$('start').disabled=true;$('netHost').disabled=$('netJoin').disabled=true;$('netStop').hidden=false;status('연결 준비 중...');return ++generation;}
+  let library=null;
+  function loadLibrary(){
+    if(window.Peer)return Promise.resolve();
+    if(!library)library=new Promise((resolve,reject)=>{
+      const script=document.createElement('script');script.src='https://unpkg.com/peerjs@1.5.5/dist/peerjs.min.js';
+      script.onload=()=>window.Peer?resolve():reject(new Error('라이브러리 로드 실패'));
+      script.onerror=()=>reject(new Error('라이브러리 로드 실패'));document.head.append(script);
+    }).catch(e=>{library=null;throw e});return library;
+  }
+  function snapshot(){return {type:'state',mapIndex,mode,round,timer,remaining,winner,roundWon,scores,p,rockets,bursts,crystals:crystals.map(c=>c.wait),trace};}
+  function receiveState(m){
+    if(!Array.isArray(m.p)||m.p.length!==2||!Array.isArray(m.scores)||!['ready','live','point','end'].includes(m.mode)||!Number.isInteger(m.mapIndex)||m.mapIndex<0||m.mapIndex>=maps.length)return;
+    const previous=mode, changed=m.round!==guestRound;
+    if(mapIndex!==m.mapIndex){buildMap(m.mapIndex);groundGrid.clear();gl.bindBuffer(gl.ARRAY_BUFFER,terrain);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(scene),gl.STATIC_DRAW);}
+    p=[m.p[1],m.p[0]].map(o=>({...o,ammo:o.ammo===null?Infinity:o.ammo}));
+    if(changed||!guestAim){guestAim={a:p[0].aim,t:p[0].target};guestRound=m.round;}
+    p[0].aim=guestAim.a;p[0].target=guestAim.t;
+    round=m.round;timer=m.timer;remaining=m.remaining;winner=m.winner<0?-1:1-m.winner;roundWon=m.roundWon;
+    scores=[m.scores[1],m.scores[0]];
+    rockets=(m.rockets||[]).map(o=>({...o,i:1-o.i}));bursts=(m.bursts||[]).map(o=>({...o,i:1-o.i}));
+    trace=m.trace;crystals.forEach((c,i)=>{c.wait=m.crystals?.[i]||0});mode=m.mode;
+    if(previous!==mode&&mode!=='live')clear();
+    if(mode==='end'){
+      if(previous!=='end')modal(scores[0]===scores[1]?'무승부':scores[0]>scores[1]?'온라인 승리!':'상대 플레이어 승리',scores.join(' 대 '),'대기실로');
+      return;
+    }
+    $('modal').hidden=$('load').hidden=true;$('bar').hidden=$('stats').hidden=false;$('pause').textContent='온라인 종료';
+  }
+  function attach(c,token){
+    conn=c;
+    c.on('open',()=>{if(token!==generation)return;status('친구와 연결되었습니다.');if(role==='guest')send({type:'hello',choice:selected[0]});});
+    c.on('data',m=>{
+      if(token!==generation||!m||typeof m!=='object')return;
+      if(role==='host'&&m.type==='hello'&&mode==='select'){
+        selected[1]=clamp(Math.floor(finite(m.choice)),0,guns.length-1);begin();$('pause').textContent='온라인 종료';send(snapshot());return;
+      }
+      if(role==='host'&&m.type==='input'&&mode==='live'&&m.round===round){
+        remote={f:clamp(finite(m.f),-1,1),s:clamp(finite(m.s),-1,1),a:finite(m.a,p[1].aim),t:clamp(finite(m.t),-1.48,.76),held:!!m.held};
+        if(m.tap)pending.push('tap');if(Array.isArray(m.events))pending.push(...m.events.filter(e=>['jump','slide','reload'].includes(e)).slice(0,8));pending=pending.slice(-20);lastInput=performance.now();
+      }
+      if(role==='guest'&&m.type==='state')receiveState(m);
+    });
+    c.on('close',()=>{if(token===generation)stop('친구와 연결이 종료되었습니다.');});
+    c.on('error',()=>{if(token===generation)stop('연결 오류. 다른 네트워크에서 다시 시도해 보세요.');});
+  }
+  function watchPeer(token){peer.on('error',e=>{if(token===generation)stop('연결 오류: '+(e.type||'unknown'));});}
+  $('netHost').onclick=async()=>{
+    const token=loading('host');try{await loadLibrary();if(token!==generation)return;
+      const code=Array.from(crypto.getRandomValues(new Uint8Array(6)),n=>n.toString(16).padStart(2,'0')).join('').toUpperCase();
+      peer=new Peer('sun-arena-'+code);watchPeer(token);
+      peer.on('open',()=>{if(token===generation){$('netCode').value=code;status('방 코드: '+code+' · 친구가 참가하면 시작됩니다.');}});
+      peer.on('connection',c=>{if(token!==generation||conn){c.close();return;}attach(c,token);});
+    }catch(e){if(token===generation)stop('연결 준비 실패: '+e.message);}
+  };
+  $('netJoin').onclick=async()=>{
+    const code=$('netCode').value.trim().toUpperCase();if(!/^[0-9A-F]{12}$/.test(code)){status('12자리 방 코드를 정확히 입력하세요.');return;}
+    const token=loading('guest');try{await loadLibrary();if(token!==generation)return;
+      peer=new Peer();watchPeer(token);peer.on('open',()=>{if(token!==generation)return;attach(peer.connect('sun-arena-'+code,{serialization:'json',reliable:true}),token);});
+      setTimeout(()=>{if(token===generation&&mode==='select')stop('접속 시간이 초과되었습니다. 방 코드와 네트워크를 확인하세요.');},20000);
+    }catch(e){if(token===generation)stop('연결 준비 실패: '+e.message);}
+  };
+  $('netStop').onclick=()=>stop();
+  look=(dx,dy)=>{original.look(dx,dy);if(role==='guest'&&p[0])guestAim={a:p[0].aim,t:p[0].target};};
+  jump=i=>{if(role==='guest'&&i===0){pending.push('jump');return;}original.jump(i);};
+  slide=i=>{if(role==='guest'&&i===0){pending.push('slide');return;}original.slide(i);};
+  reload=o=>{if(role==='guest'&&o===p[0]){pending.push('reload');return;}original.reload(o);};
+  think=dt=>{
+    if(role!=='host'){original.think(dt);return;}
+    const valid=performance.now()-lastInput<400;
+    botForward=valid?(remote.f||0):0;botSide=valid?(remote.s||0):0;
+    if(valid&&Number.isFinite(remote.a)){p[1].aim=remote.a;p[1].target=remote.t;}
+    const events=pending.splice(0);for(const event of events){if(event==='jump')original.jump(1);if(event==='slide')original.slide(1);if(event==='reload')original.reload(p[1]);if(event==='tap')taps[1]=true;}
+    if(valid&&remote.held&&p[1].w===0)taps[1]=true;
+  };
+  update=(dt,elapsed)=>{
+    const now=performance.now();
+    if(role==='guest'){
+      if(mode==='live'&&conn?.open){const [f,s]=input(0),held=fireId!==null||mouse||!!K('KeyF');
+        if(now-sent>=40||taps[0]||pending.length){send({type:'input',round,f,s,a:guestAim?.a??p[0].aim,t:guestAim?.t??p[0].target,held,tap:taps[0],events:pending.splice(0)});sent=now;taps[0]=false;}
+      }return;
+    }
+    const oldMode=mode,oldRound=round;original.update(dt,elapsed);
+    if(role==='host'&&conn?.open&&mode!=='select'){
+      if(round!==oldRound||mode!==oldMode){remote={};pending=[];lastInput=0;}
+      if(now-sent>=50||mode!==oldMode){send(snapshot());sent=now;}
+    }
+  };
+  modal=(t,d,b)=>original.modal(role?t.replaceAll('훈련 봇','상대 플레이어'):t,d,b);
+  window.removeEventListener('blur',original.pause);
+  pause=()=>{if(!role)original.pause();};window.addEventListener('blur',pause);
+  $('pause').onclick=()=>role?stop():pause();
+  $('action').onclick=()=>role?stop():original.action();
+}buildMap(0);gl.bindBuffer(gl.ARRAY_BUFFER,terrain);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(scene),gl.STATIC_DRAW);mapIndex=-1;cards();spawn();requestAnimationFrame(frame);
 })();
 </script>
 </html>
